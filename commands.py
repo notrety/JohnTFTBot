@@ -332,8 +332,7 @@ class BotCommands(commands.Cog):
             gold_left = participant.get('gold_left','Unknown')
             stage, round = divmod(participant.get('last_round','Unknown') - 4 , 7)
             players_eliminated = participant.get('players_eliminated','Unknown')
-            total_damage_to_players = participant.get('total_damage_to_players','Unknown')
-            text = f"<:tft_up_arrow:1347339737014341662> Level: {level}\n💰 Gold Remaining: {gold_left}\n:skull: Last round: {stage+2}-{round}\n:crossed_swords: Players Eliminated: {players_eliminated}\n:drop_of_blood: Damage Dealt: {total_damage_to_players}"
+            text = f"<:tft_up_arrow:1347339737014341662> Level: {level}\n💰 Gold Remaining: {gold_left}\n:skull: Last round: {stage+2}-{round}\n:crossed_swords: Players Eliminated: {players_eliminated}"
             # Save & Return Image & Embed
             final_combined_image.save("player_board.png")
             file = discord.File("player_board.png", filename="player_board.png")

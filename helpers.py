@@ -899,17 +899,6 @@ def tft_trait_icon_url(trait_name, trait_icon_mapping):
     return f"https://raw.communitydragon.org/latest/game/{icon_path.lower()}.png" if icon_path else None
 
 
-def damage_icon_url():
-    """Damage-to-players icon for TFT boards: the B.F. Sword item from Data Dragon.
-    (Previously cdn.tft.tools, a third-party host whose certificate stopped working.)
-    The item's id changes between sets, so try known ids, newest first."""
-    for item_id in ("DA_Component_BFSword", "TFT_Item_BFSword"):
-        url = ddragon_tft_image("tft-item", item_id)
-        if url:
-            return url
-    return None
-
-
 async def fetch_image_or_blank(url, size):
     """fetch_image, but a missing URL or failed download gives a transparent placeholder."""
     if not url:
@@ -1474,28 +1463,21 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
 
     stats_height = 50
     stats_image = Image.new("RGBA", (900, stats_height), background_color)
-    # Decoration icons: a failed download leaves a blank space instead of failing the whole board
-    gold_image, damage_image = await asyncio.gather(
-        fetch_image_or_blank("https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-tft/global/default/images/home/tft_icon_coins.png", (40,40)),
-        fetch_image_or_blank(damage_icon_url(), (40,40)),
-    )
+    # Gold left and last round. (Damage to players was dropped: Riot's match data
+    # currently reports it as 0 for everyone.) A failed icon download leaves a blank space.
+    gold_image = await fetch_image_or_blank("https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-tft/global/default/images/home/tft_icon_coins.png", (40,40))
 
     gold_left = str(participant.get('gold_left','Unknown')) + " |"
     stage, round_num  = divmod(participant.get('last_round','Unknown') - 4 , 7)
-    total_damage_to_players = str(participant.get('total_damage_to_players','Unknown'))
-    round_str = f"| {stage+2} - {round_num}"
+    round_str = f"{stage+2} - {round_num}"
 
     draw = ImageDraw.Draw(stats_image)
     bbox = font.getbbox(gold_left)  # (x_min, y_min, x_max, y_max)
     gold_w = bbox[2] - bbox[0]
-    bbox = font.getbbox(total_damage_to_players) # (x_min, y_min, x_max, y_max)
-    damage_w = bbox[2] - bbox[0]
-    
+
     stats_image.paste(gold_image, (5,5), gold_image)
     draw.text((55,5), gold_left, font=font, fill="White")
-    stats_image.paste(damage_image, (65 + gold_w, 5), damage_image)
-    draw.text((105 + gold_w, 5), total_damage_to_players, font=font, fill="White")
-    draw.text((115 + gold_w + damage_w, 5), round_str, font=font, fill="White")
+    draw.text((65 + gold_w, 5), round_str, font=font, fill="White")
 
     # --- Combine Images ---
     final_combined_image = Image.new("RGBA", (900, companion_height + stats_height), (0, 0, 0, 0))
