@@ -41,8 +41,16 @@ if response.status_code == 200:
     # Access the 'sets' property
     sets_data = data.get("sets", {})  # Get the 'sets' dictionary, default to empty if not found
     
-    # Change this property at start of each set
-    current_set = sets_data.get("18", {})
+    # The set comes from helpers.CURRENT_TFT_SET. If CommunityDragon hasn't published that
+    # set's data yet, fall back to the newest set it has so the bot still starts.
+    set_key = str(helpers.CURRENT_TFT_SET)
+    if set_key not in sets_data:
+        available = sorted((k for k in sets_data if k.isdigit()), key=int)
+        fallback = available[-1] if available else None
+        print(f"[WARN] CommunityDragon has no data for TFT Set {set_key} yet; "
+              f"using Set {fallback} champion/trait data until it does")
+        set_key = fallback
+    current_set = sets_data.get(set_key, {}) if set_key else {}
     
     # Access the 'champions' and 'traits' lists within current set
     champ_mapping = current_set.get("champions", [])  # Get the 'champions' list, default to empty list if not found

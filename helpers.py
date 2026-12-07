@@ -17,7 +17,11 @@ import re
 import hashlib
 
 CACHE_DIR = "image_cache"
-current_tft_unix = 1787742000 
+
+# Update these at the start of each TFT set / League season.
+# Set 19 (TFT patch 19.1) launched December 1, 2026; 1796126400 = 4:00 AM Pacific that day.
+CURRENT_TFT_SET = 19
+current_tft_unix = 1796126400
 current_lol_unix = 1767873600
 
 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -821,12 +825,12 @@ def get_champ_icon(champs_data, characterName):
     print(f"tft champion {characterName} Not Found")
     return None
 
-def clean_character_id(character_id):
-    return character_id.replace("DA", "").replace("AD", "").replace("AP", "").replace("18", "").replace("Small", "").replace("_", "").lower()
+def clean_character_id(character_id, set=CURRENT_TFT_SET):
+    return character_id.replace("DA", "").replace("AD", "").replace("AP", "").replace(str(set), "").replace("Small", "").replace("_", "").lower()
 
 def get_champ_asset(set, characterId):
-    characterId = clean_character_id(characterId)
-    if characterId == "luxbase":
+    characterId = clean_character_id(characterId, set)
+    if set == 18 and characterId == "luxbase":
         return f"https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/assets/characters/tft18_lux/skins/base/images/tft18_lux_splash_tile_7.tft_set18.png"
     
     return f"https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/assets/characters/tft{set}_{characterId}/tft{set}_{characterId}_square.tft_set{set}.png"
@@ -1345,7 +1349,7 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
         # if champ_icon_path:
         #     champion_url = f"https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/{champ_icon_path}.png"
 
-        champion_url = get_champ_asset(18, champion_name)
+        champion_url = get_champ_asset(CURRENT_TFT_SET, champion_name)
 
         champ_task = fetch_image(champion_url, (64, 64))
         rarity_task = fetch_image(rarity_url, (72, 72))
