@@ -847,6 +847,64 @@ def get_item_icon(items_data, itemName):
     print(f"tft item {itemName} Not Found")
     return "assets/maps/tft/icons/items/hexcore/tft_item_blank.png"
 
+# ---------------------------------------------------------------------------
+# Data Dragon (Riot's official asset CDN) for set-specific TFT images
+# ---------------------------------------------------------------------------
+# Data Dragon publishes new sets on release day and lists each champion, trait and
+# item under the exact id Riot's match data uses (e.g. "DA_19_Ahri", "DA_Arcanist19",
+# "DA_AdaptiveHelm"), so no path guessing is needed. CommunityDragon is only used as a
+# fallback for these, and still serves everything that isn't set-specific (rarity
+# frames, stars, trait textures, tacticians, League assets).
+
+DDRAGON = "https://ddragon.leagueoflegends.com"
+_ddragon = {"version": None, "tft-champion": {}, "tft-trait": {}, "tft-item": {}}
+
+
+def load_ddragon_tft():
+    """Load the newest Data Dragon TFT champion/trait/item data (blocking; run once at startup)."""
+    version = requests.get(f"{DDRAGON}/api/versions.json", timeout=20).json()[0]
+    for kind in ("tft-champion", "tft-trait", "tft-item"):
+        data = requests.get(f"{DDRAGON}/cdn/{version}/data/en_US/{kind}.json", timeout=30).json()["data"]
+        # Index by both the dictionary key and the entry's id (they normally match)
+        _ddragon[kind] = {**data, **{entry.get("id", key): entry for key, entry in data.items()}}
+    _ddragon["version"] = version
+    print(f"Data Dragon {version}: {len(_ddragon['tft-champion'])} champions, "
+          f"{len(_ddragon['tft-trait'])} traits, {len(_ddragon['tft-item'])} items")
+
+
+def ddragon_tft_image(kind, api_id):
+    """Data Dragon image URL for a TFT champion ("tft-champion", square icon), trait or item, or None."""
+    entry = _ddragon[kind].get(api_id)
+    if not entry or not _ddragon["version"]:
+        return None
+    image = entry.get("image", {})
+    # Champions have a wide splash ("full") and a square portrait ("icon"); use the square one
+    filename = image.get("icon") if kind == "tft-champion" and image.get("icon") else image.get("full")
+    if not filename:
+        return None
+    return f"{DDRAGON}/cdn/{_ddragon['version']}/img/{image.get('group', kind)}/{filename}"
+
+
+def tft_champion_icon_url(character_id):
+    """Square unit icon: Data Dragon, falling back to the CommunityDragon path."""
+    return ddragon_tft_image("tft-champion", character_id) or get_champ_asset(CURRENT_TFT_SET, character_id)
+
+
+def tft_trait_icon_url(trait_name, trait_icon_mapping):
+    """Trait icon: Data Dragon, falling back to CommunityDragon. None if neither knows the trait."""
+    url = ddragon_tft_image("tft-trait", trait_name)
+    if url:
+        return url
+    icon_path = get_trait_icon(trait_icon_mapping, trait_name)
+    return f"https://raw.communitydragon.org/latest/game/{icon_path.lower()}.png" if icon_path else None
+
+
+def tft_item_icon_url(item_name, item_mapping):
+    """Item icon: Data Dragon, falling back to CommunityDragon (blank item icon if unknown)."""
+    return (ddragon_tft_image("tft-item", item_name)
+            or f"https://raw.communitydragon.org/latest/game/{get_item_icon(item_mapping, item_name).lower()}")
+
+
 def get_companion_icon(companions_json, contentId):
     for companion in companions_json:
         if contentId == companion.get("contentId"):
@@ -1349,7 +1407,7 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
         # if champ_icon_path:
         #     champion_url = f"https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/{champ_icon_path}.png"
 
-        champion_url = get_champ_asset(CURRENT_TFT_SET, champion_name)
+        champion_url = tft_champion_icon_url(champion_name)
 
         champ_task = fetch_image(champion_url, (64, 64))
         rarity_task = fetch_image(rarity_url, (72, 72))
@@ -1785,9 +1843,11 @@ async def trait_image(trait_name: str, style: int, trait_icon_mapping):
         texture_url = f"https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-tft/global/default/{dicts.style_to_texture.get(style, 'default_texture')}.png"
         texture = await fetch_image(texture_url)
 
-        # Download the trait icon
-        icon_path = get_trait_icon(trait_icon_mapping, trait_name).lower()
-        icon_url = f"https://raw.communitydragon.org/latest/game/{icon_path}.png"
+        # Download the trait icon (Data Dragon first, CommunityDragon as fallback)
+        icon_url = tft_trait_icon_url(trait_name, trait_icon_mapping)
+        if not icon_url:
+            print(f"Trait icon not found for {trait_name}")
+            return None
 
         icon = await fetch_image(icon_url)
 
@@ -1839,10 +1899,7 @@ async def champion_image(unit, item_mapping):
 
         # Add item icons if available
         if item_names:
-            item_urls = [
-                f"https://raw.communitydragon.org/latest/game/{get_item_icon(item_mapping, item).lower()}"
-                for item in item_names
-            ]
+            item_urls = [tft_item_icon_url(item, item_mapping) for item in item_names]
 
             fetch_tasks = [
                 fetch_image(url, (24,24))

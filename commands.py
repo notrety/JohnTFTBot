@@ -290,7 +290,7 @@ class BotCommands(commands.Cog):
                 # if champ_icon_path:
                 #     champion_url = f"https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/{champ_icon_path}.png"
 
-                champion_url = helpers.get_champ_asset(helpers.CURRENT_TFT_SET, champion_name)
+                champion_url = helpers.tft_champion_icon_url(champion_name)
                 champ_task = helpers.fetch_image(champion_url, (64, 64))
                 rarity_task = helpers.fetch_image(rarity_url, (72, 72))
                 

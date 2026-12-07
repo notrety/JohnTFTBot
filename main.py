@@ -103,6 +103,12 @@ if response.status_code == 200:
 else:
     print("Failed to fetch data")
 
+# Data Dragon: TFT champion, trait and item icons (CommunityDragon is the fallback)
+try:
+    helpers.load_ddragon_tft()
+except Exception as e:
+    print(f"[WARN] Data Dragon TFT data failed to load, using CommunityDragon only: {e}")
+
 # Enable all necessary intents
 intents = discord.Intents.default()
 intents.message_content = True  # Enable message content intent
