@@ -899,6 +899,28 @@ def tft_trait_icon_url(trait_name, trait_icon_mapping):
     return f"https://raw.communitydragon.org/latest/game/{icon_path.lower()}.png" if icon_path else None
 
 
+def damage_icon_url():
+    """Damage-to-players icon for TFT boards: the B.F. Sword item from Data Dragon.
+    (Previously cdn.tft.tools, a third-party host whose certificate stopped working.)
+    The item's id changes between sets, so try known ids, newest first."""
+    for item_id in ("DA_Component_BFSword", "TFT_Item_BFSword"):
+        url = ddragon_tft_image("tft-item", item_id)
+        if url:
+            return url
+    return None
+
+
+async def fetch_image_or_blank(url, size):
+    """fetch_image, but a missing URL or failed download gives a transparent placeholder."""
+    if not url:
+        return blank_icon(size)
+    try:
+        return await fetch_image(url, size)
+    except Exception as e:
+        print(f"[WARN] Image failed to load ({url}): {e}")
+        return blank_icon(size)
+
+
 def tft_item_icon_url(item_name, item_mapping):
     """Item icon: Data Dragon, falling back to CommunityDragon (blank item icon if unknown)."""
     return (ddragon_tft_image("tft-item", item_name)
@@ -1452,8 +1474,11 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
 
     stats_height = 50
     stats_image = Image.new("RGBA", (900, stats_height), background_color)
-    gold_image = await fetch_image("https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-tft/global/default/images/home/tft_icon_coins.png", (40,40))
-    damage_image = await fetch_image("https://cdn.tft.tools/general/announce_icon_combat.png", (40,40))
+    # Decoration icons: a failed download leaves a blank space instead of failing the whole board
+    gold_image, damage_image = await asyncio.gather(
+        fetch_image_or_blank("https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-tft/global/default/images/home/tft_icon_coins.png", (40,40)),
+        fetch_image_or_blank(damage_icon_url(), (40,40)),
+    )
 
     gold_left = str(participant.get('gold_left','Unknown')) + " |"
     stage, round_num  = divmod(participant.get('last_round','Unknown') - 4 , 7)
