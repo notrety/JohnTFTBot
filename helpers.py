@@ -1402,7 +1402,7 @@ def ordinal(n):
     return f"{n}{suffix}"
 
 
-async def generate_board_preview(index, puuid, region, mass_region, match_id, tft_token, mappings):
+async def generate_board_preview(index, puuid, region, mass_region, match_id, tft_token, mappings, lp_delta=None):
     """Board image for one player in a TFT match. index is the position in the lobby sorted by
     placement (0 = 1st); pass None to show the player with this puuid."""
 
@@ -1422,10 +1422,10 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
         index = current_index
     participant = participants_sorted[index]
 
-    return await render_tft_board(participant, puuid, region, tft_token, mappings, match_id, index)
+    return await render_tft_board(participant, puuid, region, tft_token, mappings, match_id, index, lp_delta=lp_delta)
 
 
-async def render_tft_board(participant, viewer_puuid, region, tft_token, mappings, match_id, index, rank=None):
+async def render_tft_board(participant, viewer_puuid, region, tft_token, mappings, match_id, index, rank=None, lp_delta=None):
     """Draw one player's board from Riot-shaped participant data: live match data, or a board
     stored in tft_games (see participant_from_board). viewer_puuid gets the highlighted
     background. rank is an optional (tier, division) for the badge; without it the player's
@@ -1615,6 +1615,14 @@ async def render_tft_board(participant, viewer_puuid, region, tft_token, mapping
     stats_image.paste(gold_image, (5,5), gold_image)
     draw.text((55,5), gold_left, font=font, fill="White")
     draw.text((65 + gold_w, 5), round_str, font=font, fill="White")
+
+    # Optional LP change after the round: "gold | round | +22 LP" (blue gain, red loss)
+    if lp_delta is not None:
+        x = 65 + gold_w + draw.textlength(round_str, font=font) + 10
+        draw.text((x, 5), "|", font=font, fill="White")
+        x += draw.textlength("|", font=font) + 10
+        lp_color = "#5485eb" if lp_delta > 0 else "#e64253" if lp_delta < 0 else "#8a8a8a"
+        draw.text((x, 5), f"{lp_delta:+d} LP", font=font, fill=lp_color)
 
     # --- Combine Images ---
     final_combined_image = Image.new("RGBA", (900, companion_height + stats_height), (0, 0, 0, 0))

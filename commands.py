@@ -1679,6 +1679,8 @@ class BotCommands(commands.Cog):
         sem = asyncio.Semaphore(2)
 
         async def render(row):
+            # LP change goes on the board's stats line (left off when it can't be known reliably)
+            delta = await helpers.get_match_lp_delta(self.pool, "TFT", puuid, row['match_id'])
             async with sem:
                 if row['board']:
                     # Drawn from the database: no Riot match request, rank badge from the stored elo
@@ -1689,19 +1691,15 @@ class BotCommands(commands.Cog):
                         rank = (tier, division)
                     result = await helpers.render_tft_board(
                         participant, puuid, region, self.tft_token, mappings,
-                        row['match_id'], row['placement'] - 1, rank=rank)
+                        row['match_id'], row['placement'] - 1, rank=rank, lp_delta=delta)
                 else:
                     # Games saved before boards were stored: fetch the match from Riot
                     result = await helpers.generate_board_preview(
-                        None, puuid, region, mass_region, row['match_id'], self.tft_token, mappings)
+                        None, puuid, region, mass_region, row['match_id'], self.tft_token, mappings,
+                        lp_delta=delta)
             if isinstance(result, str):  # error message instead of a board
                 raise RuntimeError(result)
             board_embed, board_file, _ = result
-            title = f"{helpers.ordinal(row['placement'])} place"
-            delta = await helpers.get_match_lp_delta(self.pool, "TFT", puuid, row['match_id'])
-            if delta is not None:
-                title += f" · {delta:+d} LP"
-            board_embed.title = title
             return board_embed, board_file
 
         async with ctx.typing():
