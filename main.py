@@ -204,6 +204,8 @@ async def on_ready():
 
     bot.loop.create_task(scheduler(pool, interval_minutes=5))
     bot.loop.create_task(cutoff_scheduler(pool))
+    # Fill stored boards for this set's games saved before boards were stored (resumes after restarts)
+    helpers.start_board_backfill(pool, tft_token)
     try:
         await bot.load_extension('commands')
         await bot.tree.sync()

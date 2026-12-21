@@ -296,17 +296,18 @@ class BotCommands(commands.Cog):
                 
                 icon_resized, rarity_resized = await asyncio.gather(champ_task, rarity_task)
 
-                champ_unit_data_unsorted.append({
+                return {
                     "champion_name": champion_name,
                     "icon_resized": icon_resized,
                     "rarity_resized": rarity_resized,
                     "rarity": rarity,
                     "tier": tier,
                     "item_names": item_names
-                })
+                }
 
-            # Fetch all champion icons & rarity images concurrently
-            await asyncio.gather(*[process_unit(unit) for unit in units])
+            # Fetch all champion icons & rarity images concurrently (gather keeps the units' order,
+            # so tied units no longer swap places between renders)
+            champ_unit_data_unsorted = list(await asyncio.gather(*[process_unit(unit) for unit in units]))
             champ_unit_data = sorted(champ_unit_data_unsorted, key=lambda x: x['rarity'])
 
             # --- Paste Champions & Items ---
@@ -410,7 +411,6 @@ class BotCommands(commands.Cog):
         # index, puuid, region, mass_region, match_id, tft_token, mappings
         embed, file, _ = await helpers.generate_board_preview(current_index, puuid, region, mass_region, match_id, tft_token, mappings)
         await ctx.send(embed=embed, file=file, view=PlayerSwitchView(current_index, ctx.author.id))
-        os.remove("player_board.png")
 
     # League recent command
     @commands.command(name="recentleague", aliases=["rl","lr","lrn","lrd","lra","lrf","lrc","lrac","lrq","lr5"])
@@ -1581,7 +1581,7 @@ class BotCommands(commands.Cog):
             
             # 🔹 Fetch today's games
             rows = await conn.fetch('''
-                SELECT placement, elo, game_datetime
+                SELECT match_id, placement, elo, game_datetime, board
                 FROM tft_games
                 WHERE tft_puuid = $1
                 AND game_datetime >= $2
@@ -1661,9 +1661,64 @@ class BotCommands(commands.Cog):
         )
 
         embed.set_thumbnail(url=url)
-        embed.set_footer(text="Last five matches below")
+        embed.set_footer(text="Last five matches below" if rows else "No games played today")
 
         await ctx.send(embed=embed)
+
+        if not rows:
+            return
+
+        # 🔹 Boards for the last 5 games today (match ids from the database, boards from Riot)
+        mappings = {
+            "item_mapping": self.item_mapping,
+            "companion_mapping": self.companion_mapping,
+            "champ_mapping": self.champ_mapping,
+            "trait_icon_mapping": self.trait_icon_mapping,
+        }
+        recent_rows = rows[:5]
+        sem = asyncio.Semaphore(2)
+
+        async def render(row):
+            async with sem:
+                if row['board']:
+                    # Drawn from the database: no Riot match request, rank badge from the stored elo
+                    participant = helpers.participant_from_board(row['board'], puuid, row['placement'])
+                    rank = None
+                    if row['elo'] is not None:
+                        tier, division, _ = helpers.lp_to_div(row['elo'], "TFT", region)
+                        rank = (tier, division)
+                    result = await helpers.render_tft_board(
+                        participant, puuid, region, self.tft_token, mappings,
+                        row['match_id'], row['placement'] - 1, rank=rank)
+                else:
+                    # Games saved before boards were stored: fetch the match from Riot
+                    result = await helpers.generate_board_preview(
+                        None, puuid, region, mass_region, row['match_id'], self.tft_token, mappings)
+            if isinstance(result, str):  # error message instead of a board
+                raise RuntimeError(result)
+            board_embed, board_file, _ = result
+            title = f"{helpers.ordinal(row['placement'])} place"
+            delta = await helpers.get_match_lp_delta(self.pool, "TFT", puuid, row['match_id'])
+            if delta is not None:
+                title += f" · {delta:+d} LP"
+            board_embed.title = title
+            return board_embed, board_file
+
+        async with ctx.typing():
+            results = await asyncio.gather(*(render(r) for r in recent_rows), return_exceptions=True)
+
+        embeds, files = [], []
+        for row, res in zip(recent_rows, results):
+            if isinstance(res, Exception):
+                print(f"Board failed for {row['match_id']}: {res!r}")
+                continue
+            embeds.append(res[0])
+            files.append(res[1])
+
+        if embeds:
+            await ctx.send(embeds=embeds, files=files)
+        else:
+            await ctx.send("Couldn't load today's boards. Try again in a moment.")
 
     # Short how-to guide; the full command list lives in !commands
     @commands.command(name="help", aliases=["howto", "guide"])

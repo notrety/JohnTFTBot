@@ -15,6 +15,7 @@ from discord.http import Route
 import os
 import re
 import hashlib
+import json
 
 CACHE_DIR = "image_cache"
 
@@ -275,6 +276,82 @@ def start_backfill(pool, user_id, tft_token, lol_token):
     return task
 
 
+_board_backfill_task: asyncio.Task | None = None
+
+
+async def backfill_tft_boards(pool, tft_token, since_ms=None):
+    """Fill tft_games.board for stored games that don't have it yet (games saved before boards
+    were stored), from the current set's start by default.
+
+    One Riot request per match fills every linked player in that lobby. Newest games go first,
+    so recent games are drawable from the database soonest. Requests use the background pace,
+    so commands keep priority (the 5-minute updates share that pace, so they run slower until
+    this finishes). It only picks up games whose board is still empty, so a restart resumes it.
+    """
+    since_ms = since_ms if since_ms is not None else current_tft_unix * 1000
+    async with pool.acquire() as conn:
+        matches = await conn.fetch('''
+            SELECT g.match_id,
+                   array_agg(g.tft_puuid) AS puuids,
+                   MIN(u.mass_region) AS mass_region
+            FROM tft_games g
+            JOIN users u ON u.tft_puuid = g.tft_puuid
+            WHERE g.board IS NULL AND g.game_datetime >= $1
+            GROUP BY g.match_id
+            ORDER BY MAX(g.game_datetime) DESC;
+        ''', since_ms)
+
+    if not matches:
+        print("[BOARD BACKFILL] Nothing to do")
+        return
+    print(f"[BOARD BACKFILL] {len(matches)} matches to fill (about {len(matches) / BACKGROUND_RPS / 60:.0f} min at the background pace)")
+
+    start = time.monotonic()
+    async with riot_client(tft_token, background=True) as client:
+        async def fill(m):
+            """Fetch one match and store the board of every linked player in it. True on success."""
+            try:
+                match_info = await client.get_tft_match_v1_match(region=m['mass_region'], id=m['match_id'])
+                by_puuid = {p['puuid']: p for p in match_info['info']['participants']}
+                updates = [
+                    (json.dumps(tft_board_data(by_puuid[puuid]), separators=(',', ':')), m['match_id'], puuid)
+                    for puuid in m['puuids'] if puuid in by_puuid
+                ]
+                if updates:
+                    async with pool.acquire() as conn:
+                        await conn.executemany('''
+                            UPDATE tft_games SET board = $1::jsonb
+                            WHERE match_id = $2 AND tft_puuid = $3 AND board IS NULL;
+                        ''', updates)
+                return True
+            except Exception as e:
+                print(f"[BOARD BACKFILL] {m['match_id']} failed: {e}")
+                return False
+
+        failed = []
+        for n, m in enumerate(matches, 1):
+            if not await fill(m):
+                failed.append(m)
+            if n % 100 == 0:
+                print(f"[BOARD BACKFILL] {n}/{len(matches)} matches ({time.monotonic() - start:.0f}s)")
+
+        # One more try for failures (e.g. a brief Riot rate limit); anything left waits for the next restart
+        if failed:
+            print(f"[BOARD BACKFILL] Retrying {len(failed)} failed matches")
+            failed = [m for m in failed if not await fill(m)]
+
+    print(f"[BOARD BACKFILL] Done: {len(matches) - len(failed)} filled, {len(failed)} failed, "
+          f"{time.monotonic() - start:.0f}s")
+
+
+def start_board_backfill(pool, tft_token):
+    """Start the board backfill once per process (on_ready can fire again after reconnects)."""
+    global _board_backfill_task
+    if _board_backfill_task is None or _board_backfill_task.done():
+        _board_backfill_task = asyncio.create_task(backfill_tft_boards(pool, tft_token))
+    return _board_backfill_task
+
+
 async def fetch_match_rows(puuid, game, mass_region, token, match_list, elo=None, background=False):
     """Fetch match details from Riot and return insertable rows (ranked, current set only)."""
     rows = []
@@ -308,7 +385,8 @@ async def fetch_match_rows(puuid, game, mass_region, token, match_list, elo=None
                         traits = [{"name": t["name"], "style": t["style"]} for t in p.get("traits", [])]
                         rows.append((
                             match_id, puuid, game_datetime, p['placement'], champions, items, traits,
-                            p['total_damage_to_players'], p['level'], elo
+                            p['total_damage_to_players'], p['level'], elo,
+                            json.dumps(tft_board_data(p), separators=(',', ':'))
                         ))
 
                 elif game == 'League':
@@ -339,8 +417,8 @@ async def insert_match_rows(conn, game, rows):
         return
     if game == 'TFT':
         await conn.executemany('''
-            INSERT INTO tft_games (match_id, tft_puuid, game_datetime, placement, champions, items, traits, damage_dealt, level, elo)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+            INSERT INTO tft_games (match_id, tft_puuid, game_datetime, placement, champions, items, traits, damage_dealt, level, elo, board)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)
             ON CONFLICT (match_id, tft_puuid) DO NOTHING;
         ''', rows)
     else:
@@ -607,6 +685,8 @@ async def ensure_game_indexes(pool):
     these every "this player's games" query (champion stats, !lr, !lt, summaries, LP
     changes) scans the whole table."""
     async with pool.acquire() as conn:
+        # Board data for redrawing TFT boards without asking Riot (NULL for older games)
+        await conn.execute("ALTER TABLE tft_games ADD COLUMN IF NOT EXISTS board JSONB;")
         await conn.execute('''
             CREATE INDEX IF NOT EXISTS league_games_puuid_time_idx
                 ON league_games (league_puuid, game_datetime DESC);
@@ -1279,7 +1359,52 @@ async def nth_league_match(token, region, puuid, queue, n):
     print(f"Fetched match IDs: {ids} for PUUID: {puuid}")
     return ids[0] if ids else None
 
+def tft_board_data(participant):
+    """The parts of a match participant needed to redraw their board later (stored as
+    tft_games.board, about 1.3 KB per game)."""
+    return {
+        "game_name": participant.get("riotIdGameName"),
+        "tag_line": participant.get("riotIdTagline"),
+        "level": participant.get("level"),
+        "gold_left": participant.get("gold_left"),
+        "last_round": participant.get("last_round"),
+        "players_eliminated": participant.get("players_eliminated"),
+        "companion_id": (participant.get("companion") or {}).get("content_ID"),
+        "traits": [{"name": t["name"], "style": t["style"]}
+                   for t in participant.get("traits", []) if t.get("style", 0) >= 1],
+        "units": [{"character_id": u["character_id"], "tier": u["tier"], "rarity": u["rarity"],
+                   "itemNames": u.get("itemNames", [])} for u in participant.get("units", [])],
+    }
+
+
+def participant_from_board(board, puuid, placement):
+    """Rebuild a Riot-shaped participant (what render_tft_board expects) from a stored board."""
+    if isinstance(board, str):
+        board = json.loads(board)
+    return {
+        "puuid": puuid,
+        "placement": placement,
+        "riotIdGameName": board.get("game_name") or "Unknown",
+        "riotIdTagline": board.get("tag_line") or "Unknown",
+        "level": board.get("level"),
+        "gold_left": board.get("gold_left"),
+        "last_round": board.get("last_round"),
+        "players_eliminated": board.get("players_eliminated"),
+        "companion": {"content_ID": board.get("companion_id")},
+        "traits": board.get("traits", []),
+        "units": board.get("units", []),
+    }
+
+
+def ordinal(n):
+    """1 -> "1st", 2 -> "2nd", 3 -> "3rd", 4 -> "4th", ..."""
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
 async def generate_board_preview(index, puuid, region, mass_region, match_id, tft_token, mappings):
+    """Board image for one player in a TFT match. index is the position in the lobby sorted by
+    placement (0 = 1st); pass None to show the player with this puuid."""
 
     async with RiotAPIClient(default_headers={"X-Riot-Token": tft_token}) as client:
         match_info = await client.get_tft_match_v1_match(region=mass_region, id=match_id)
@@ -1293,7 +1418,18 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
     participants_sorted = sorted(participants, key=lambda x: x['placement'])
     puuid_list = [p['puuid'] for p in participants_sorted]
     current_index = puuid_list.index(puuid)
+    if index is None:
+        index = current_index
     participant = participants_sorted[index]
+
+    return await render_tft_board(participant, puuid, region, tft_token, mappings, match_id, index)
+
+
+async def render_tft_board(participant, viewer_puuid, region, tft_token, mappings, match_id, index, rank=None):
+    """Draw one player's board from Riot-shaped participant data: live match data, or a board
+    stored in tft_games (see participant_from_board). viewer_puuid gets the highlighted
+    background. rank is an optional (tier, division) for the badge; without it the player's
+    current rank is looked up. Returns (embed, file, image)."""
 
     # --- Traits Processing ---
     traits = participant['traits']
@@ -1309,7 +1445,7 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
 
     trait_img_height = 110
     trait_final_width = 675
-    if puuid == participant['puuid']:
+    if viewer_puuid == participant.get('puuid'):
         background_color = "#2F3136"
     else:
         background_color = (0,0,0,0)
@@ -1366,20 +1502,20 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
         draw.text((15,190), display_name, font=font, fill="white")
     companion_final_image.paste(circle_img, (15,90), circle_img)
 
-    try: 
-        rank_info = await get_rank_info(region, participant["puuid"], tft_token)
-    except Exception as err:
-        return None, f"Error fetching rank info for {gameName}#{tagLine}: {err}"
-
-    tier = "UNRANKED"
-    rank = "I"
-    if rank_info:
-        for entry in rank_info:
+    tier, division = "UNRANKED", "I"
+    if rank:
+        tier, division = rank
+    else:
+        try:
+            rank_info = await get_rank_info(region, participant["puuid"], tft_token)
+        except Exception as err:
+            print(f"[WARN] Rank lookup failed for board: {err}")
+            rank_info = []
+        for entry in rank_info or []:
             if entry['queueType'] == 'RANKED_TFT':
-                tier = entry['tier']
-                rank = entry['rank']
+                tier, division = entry['tier'], entry['rank']
 
-    rank_str = rank_label(tier, rank)
+    rank_str = rank_label(tier, division)
 
     bbox = font.getbbox(rank_str)  # (x_min, y_min, x_max, y_max)
     text_w = bbox[2] - bbox[0]
@@ -1427,19 +1563,20 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
 
         print(f"Finished: {champion_name}")
 
-        champ_unit_data_unsorted.append({
+        return {
             "champion_name": champion_name,
             "icon_resized": icon_resized,
             "rarity_resized": rarity_resized,
             "rarity": rarity,
             "tier": tier,
             "item_names": item_names
-        })
+        }
 
-    # Fetch all champion icons & rarity images concurrently
+    # Fetch all champion icons & rarity images concurrently. gather keeps the units' original
+    # order (collecting them as they finished made tied units swap places between renders).
     print("Starting gather...")
 
-    await asyncio.gather(*[process_unit(unit) for unit in units])
+    champ_unit_data_unsorted = list(await asyncio.gather(*[process_unit(unit) for unit in units]))
 
     print("Finished gather!")
     print(f"Got {len(champ_unit_data_unsorted)} units")
@@ -1490,15 +1627,19 @@ async def generate_board_preview(index, puuid, region, mass_region, match_id, tf
     gameName = participant.get('riotIdGameName', 'Unknown')
     tagLine = participant.get('riotIdTagline', 'Unknown')
 
-    # Save & Return Image & Embed
-    final_combined_image.save("player_board.png")
+    # Return Image & Embed. Rendered in memory under a name unique to this match and
+    # player, so several boards can be built at once (e.g. !t) without overwriting each other.
     embed_colors = ['#F0B52B', "#B8B5B5", '#A45F00', '#595988', "#748283", '#748283', '#748283', '#748283']
     embed = discord.Embed(
         color=discord.Color(int(embed_colors[player_placement - 1].strip("#"), 16))
     )
 
-    file = discord.File("player_board.png", filename="player_board.png")
-    embed.set_image(url="attachment://player_board.png")
+    buffer = BytesIO()
+    final_combined_image.save(buffer, format="PNG")
+    buffer.seek(0)
+    filename = f"board_{match_id}_{index + 1}.png"
+    file = discord.File(buffer, filename=filename)
+    embed.set_image(url=f"attachment://{filename}")
 
     return embed, file, final_combined_image
 
