@@ -172,182 +172,12 @@ class BotCommands(commands.Cog):
         puuid_list = [p['puuid'] for p in participants_sorted]
         current_index = puuid_list.index(puuid)
         
-        async def generate_board_strip(index):
-            participant = participants_sorted[index]
-
-            # --- Traits Processing ---
-            traits = participant['traits']
-            filtered_traits = [trait for trait in traits if trait['style'] >= 1]
-            sorted_traits = sorted(filtered_traits, key=lambda x: dicts.style_order.get(x['style'], 5))
-            num_traits = len(sorted_traits)
-            if num_traits <= 5:
-                start_y = 40
-            elif num_traits <= 9:
-                start_y = 20
-            else: 
-                start_y = 0
-
-            trait_img_width = 56
-            trait_img_height = 150
-            trait_final_width = 310
-            if puuid == participant['puuid']:
-                background_color = "#2F3136"
-            else:
-                background_color = (0,0,0,0)
-
-            trait_final_image = Image.new("RGBA", (trait_final_width, trait_img_height), background_color)
-
-            async def process_trait(trait, i):
-                temp_image = await helpers.trait_image(trait['name'], trait['style'], mappings["trait_icon_mapping"])
-                if temp_image:
-                    temp_image = temp_image.convert("RGBA")
-                    temp_image.thumbnail((trait_img_width, int(trait_img_width*1.16)))
-                    mask = temp_image.split()[3]
-                    if i < 5:
-                        trait_final_image.paste(temp_image, (10 + trait_img_width * i, start_y), mask)
-                    elif i < 9:
-                        trait_final_image.paste(temp_image, (10 + int(trait_img_width * (i - 4.5)), start_y + int(trait_img_width * 0.8)), mask)
-                    else:
-                        trait_final_image.paste(temp_image, (10 + trait_img_width * int(i - 9), start_y + int(trait_img_width*1.6)), mask)
-
-            # Fetch trait images concurrently
-            await asyncio.gather(*[process_trait(trait, i) for i, trait in enumerate(sorted_traits)])
-            font = ImageFont.truetype("fonts/NotoSans-Bold.ttf", size=36)
-
-            companion_height = 150
-            companion_width = 220
-            companion_final_image = Image.new("RGBA", (companion_width,  companion_height), background_color)
-            companion_id = participant.get("companion", {}).get("content_ID")
-            companion_path = helpers.get_companion_icon(mappings["companion_mapping"], companion_id)
-            companion_url = f"https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/" + companion_path.lower()
-            companion_image = await helpers.fetch_image(companion_url)
-            square = helpers.center_square_crop(companion_image)
-            circle_img = helpers.circular_crop(square)
-            circle_img.thumbnail((70,70))
-            draw = ImageDraw.Draw(companion_final_image)
-
-            def truncate_text(draw, text, font, max_width):
-                # Truncate text with ellipsis (…) if it exceeds the given pixel width.
-                ellipsis = "…"
-                if draw.textlength(text, font=font) <= max_width:
-                    return text
-                while text and draw.textlength(text + ellipsis, font=font) > max_width:
-                    text = text[:-1]
-                return text + ellipsis
-
-            display_name = truncate_text(draw, participant.get('riotIdGameName', 'Unknown'), font, 200)
-
-            draw.text((20,90), display_name, font=font, fill="white")
-            companion_final_image.paste(circle_img, (20,20), circle_img)
-
-            try: 
-                rank_info = await helpers.get_rank_info(region, participant["puuid"], self.tft_token)
-            except Exception as err:
-                return None, f"Error fetching rank info for {gameName}#{tagLine}: {err}"
-        
-            tier = "UNRANKED"
-            rank = "I"
-            if rank_info:
-                for entry in rank_info:
-                    if entry['queueType'] == 'RANKED_TFT':
-                        tier = entry['tier']
-                        rank = entry['rank']
-
-            rank_str = helpers.rank_label(tier, rank)
-
-            bbox = font.getbbox(rank_str)  # (x_min, y_min, x_max, y_max)
-            text_w = bbox[2] - bbox[0]
-            padding_x = 12
-            x, y = 100, 25
-            rect_coords = [
-                x, 
-                y, 
-                x + text_w + padding_x, 
-                80
-            ]
-            draw.rounded_rectangle(rect_coords, radius=8, fill=dicts.rank_to_text_fill[tier], outline=None)
-            draw.text((x + padding_x/2, y), rank_str, font=font, fill="#fdda82" if tier == "CHALLENGER" else "white")
-
-            # --- Champions Processing ---
-            units = participant.get('units', [])
-            champ_unit_data_unsorted = []
-
-            # Calculate total champion image width
-            champ_img_width = int(min((1180 - trait_final_width - companion_width) / len(units), 70)) if units else 70
-            champ_img_height = 150
-            champ_final_image = Image.new("RGBA", ((1200 - trait_final_width - companion_width), champ_img_height), background_color)
-
-            async def process_unit(unit):
-                champion_name = unit["character_id"]
-                tier = unit["tier"]
-                rarity = unit["rarity"]
-                item_names = unit["itemNames"]
-
-                custom_rarity = dicts.rarity_map.get(rarity, rarity)
-                rarity_url = f"https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-tft-team-planner/global/default/images/cteamplanner_championbutton_tier{custom_rarity}.png"
-
-                # champ_icon_path = helpers.get_champ_icon(mappings["champ_mapping"], champion_name).lower()
-                # if champ_icon_path:
-                #     champion_url = f"https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/{champ_icon_path}.png"
-
-                champion_url = helpers.tft_champion_icon_url(champion_name)
-                champ_task = helpers.fetch_image(champion_url, (64, 64))
-                rarity_task = helpers.fetch_image(rarity_url, (72, 72))
-                
-                icon_resized, rarity_resized = await asyncio.gather(champ_task, rarity_task)
-
-                return {
-                    "champion_name": champion_name,
-                    "icon_resized": icon_resized,
-                    "rarity_resized": rarity_resized,
-                    "rarity": rarity,
-                    "tier": tier,
-                    "item_names": item_names
-                }
-
-            # Fetch all champion icons & rarity images concurrently (gather keeps the units' order,
-            # so tied units no longer swap places between renders)
-            champ_unit_data_unsorted = list(await asyncio.gather(*[process_unit(unit) for unit in units]))
-            champ_unit_data = sorted(champ_unit_data_unsorted, key=lambda x: x['rarity'])
-
-            # --- Paste Champions & Items ---
-            async def paste_champion(unit, i): 
-                champ_image = await helpers.champion_image(unit, mappings["item_mapping"])
-                if champ_image:
-                    champ_image.thumbnail((champ_img_width, 150))
-                    champ_final_image.paste(champ_image, (((champ_img_width + 1)* i), 15), champ_image)
-
-            # Process and paste champions concurrently
-            await asyncio.gather(*[paste_champion(unit, i) for i, unit in enumerate(champ_unit_data)])
-                        
-            # --- Combine Images ---
-            final_combined_image = Image.new("RGBA", (1200, 150), (0, 0, 0, 0))
-            final_combined_image.paste(trait_final_image, (companion_width, 0), trait_final_image)
-            final_combined_image.paste(champ_final_image, (companion_width + trait_final_width, 0), champ_final_image)
-            final_combined_image.paste(companion_final_image, (0,0), companion_final_image)
-
-             # Get summoner's gameName and tagLine from the match_info
-            gameName = participant.get('riotIdGameName', 'Unknown')
-            tagLine = participant.get('riotIdTagline', 'Unknown')
-            level = participant.get('level','Unknown')
-            gold_left = participant.get('gold_left','Unknown')
-            stage, round = divmod(participant.get('last_round','Unknown') - 4 , 7)
-            players_eliminated = participant.get('players_eliminated','Unknown')
-            text = f"<:tft_up_arrow:1347339737014341662> Level: {level}\n💰 Gold Remaining: {gold_left}\n:skull: Last round: {stage+2}-{round}\n:crossed_swords: Players Eliminated: {players_eliminated}"
-            # Save & Return Image & Embed
-            final_combined_image.save("player_board.png")
-            file = discord.File("player_board.png", filename="player_board.png")
-            embed = discord.Embed(title=f"{gameName}#{tagLine} - Placement {index + 1}/{len(puuid_list)}", description=text)
-            embed.set_image(url="attachment://player_board.png")
-
-            return embed, file, final_combined_image
-
         async def generate_multiple_boards(start, end):
-            # Step 1: Generate boards concurrently
-            board_tasks = [generate_board_strip(i) for i in range(start, end)]
-            board_results = await asyncio.gather(*board_tasks)  # [(embed, file, image), ...]
-
-            embeds, files, board_images = zip(*board_results)  # unpack into three tuples
+            # One thin strip per player (shared with !t), stacked into one image
+            board_images = await asyncio.gather(*[
+                helpers.render_tft_strip(participants_sorted[i], puuid, region, self.tft_token, mappings)
+                for i in range(start, end)
+            ])
             combined_image = Image.new("RGBA", (1200, 600), (255, 255, 255, 0))
 
             current_y = 0
@@ -1678,29 +1508,33 @@ class BotCommands(commands.Cog):
         recent_rows = rows[:5]
         sem = asyncio.Semaphore(2)
 
+        placement_colors = ['#F0B52B', "#B8B5B5", '#A45F00', '#595988', "#748283", '#748283', '#748283', '#748283']
+
         async def render(row):
-            # LP change goes on the board's stats line (left off when it can't be known reliably)
+            # Thin one-row strip per game (the "All Boards" layout), with placement and LP change
+            # where the name would be. LP is left off when it can't be known reliably.
             delta = await helpers.get_match_lp_delta(self.pool, "TFT", puuid, row['match_id'])
             async with sem:
                 if row['board']:
-                    # Drawn from the database: no Riot match request, rank badge from the stored elo
+                    # Stored board: no Riot match request, rank badge from the stored elo
                     participant = helpers.participant_from_board(row['board'], puuid, row['placement'])
-                    rank = None
-                    if row['elo'] is not None:
-                        tier, division, _ = helpers.lp_to_div(row['elo'], "TFT", region)
-                        rank = (tier, division)
-                    result = await helpers.render_tft_board(
-                        participant, puuid, region, self.tft_token, mappings,
-                        row['match_id'], row['placement'] - 1, rank=rank, lp_delta=delta)
                 else:
                     # Games saved before boards were stored: fetch the match from Riot
-                    result = await helpers.generate_board_preview(
-                        None, puuid, region, mass_region, row['match_id'], self.tft_token, mappings,
-                        lp_delta=delta)
-            if isinstance(result, str):  # error message instead of a board
-                raise RuntimeError(result)
-            board_embed, board_file, _ = result
-            return board_embed, board_file
+                    participant = await helpers.fetch_tft_participant(row['match_id'], mass_region, puuid, self.tft_token)
+                rank = None
+                if row['elo'] is not None:
+                    tier, division, _ = helpers.lp_to_div(row['elo'], "TFT", region)
+                    rank = (tier, division)
+                strip = await helpers.render_tft_strip(
+                    participant, puuid, region, self.tft_token, mappings,
+                    rank=rank, show_result=True, lp_delta=delta)
+
+            filename = f"strip_{row['match_id']}.png"
+            placement = row['placement']
+            color = placement_colors[placement - 1] if 1 <= placement <= 8 else "#748283"
+            strip_embed = discord.Embed(color=discord.Color(int(color.strip("#"), 16)))
+            strip_embed.set_image(url=f"attachment://{filename}")
+            return strip_embed, helpers.tft_image_file(strip, filename)
 
         async with ctx.typing():
             results = await asyncio.gather(*(render(r) for r in recent_rows), return_exceptions=True)

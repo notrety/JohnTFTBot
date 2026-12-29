@@ -1652,6 +1652,153 @@ async def render_tft_board(participant, viewer_puuid, region, tft_token, mapping
     return embed, file, final_combined_image
 
 
+async def fetch_tft_participant(match_id, mass_region, puuid, tft_token):
+    """One player's data from a TFT match, fetched from Riot (for games without a stored board)."""
+    async with riot_client(tft_token) as client:
+        match_info = await client.get_tft_match_v1_match(region=mass_region, id=match_id)
+    participant = next((p for p in match_info['info']['participants'] if p['puuid'] == puuid), None)
+    if participant is None:
+        raise ValueError(f"{puuid} is not in match {match_id}")
+    return participant
+
+
+def tft_image_file(image, filename):
+    """discord.File for a PIL image, rendered in memory."""
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    buffer.seek(0)
+    return discord.File(buffer, filename=filename)
+
+
+async def render_tft_strip(participant, viewer_puuid, region, tft_token, mappings, rank=None,
+                           show_result=False, lp_delta=None):
+    """One-row board strip (1200x150): tactician, rank badge and name | traits | units with items.
+    Used by "All Boards" on !r and by !t. With show_result, the name is replaced by the placement
+    (and LP change, if given), which is what !t wants since every strip is the same player.
+    rank is an optional (tier, division) for the badge; without it the current rank is looked up.
+    Returns a PIL image."""
+    background_color = "#2F3136" if viewer_puuid == participant.get('puuid') else (0, 0, 0, 0)
+
+    # --- Traits (up to 5 per line, wrapped onto 3 lines) ---
+    filtered_traits = [trait for trait in participant.get('traits', []) if trait['style'] >= 1]
+    sorted_traits = sorted(filtered_traits, key=lambda x: dicts.style_order.get(x['style'], 5))
+    num_traits = len(sorted_traits)
+    start_y = 40 if num_traits <= 5 else 20 if num_traits <= 9 else 0
+
+    trait_img_width = 56
+    trait_final_width = 310
+    trait_final_image = Image.new("RGBA", (trait_final_width, 150), background_color)
+
+    # Load all trait icons at once, then paste in order: the wrapped lines overlap slightly,
+    # so pasting as each download finished made the overlap differ between renders
+    trait_images = await asyncio.gather(*[
+        trait_image(trait['name'], trait['style'], mappings["trait_icon_mapping"]) for trait in sorted_traits
+    ])
+    for i, temp_image in enumerate(trait_images):
+        if not temp_image:
+            continue
+        temp_image = temp_image.convert("RGBA")
+        temp_image.thumbnail((trait_img_width, int(trait_img_width * 1.16)))
+        mask = temp_image.split()[3]
+        if i < 5:
+            pos = (10 + trait_img_width * i, start_y)
+        elif i < 9:
+            pos = (10 + int(trait_img_width * (i - 4.5)), start_y + int(trait_img_width * 0.8))
+        else:
+            pos = (10 + trait_img_width * int(i - 9), start_y + int(trait_img_width * 1.6))
+        trait_final_image.paste(temp_image, pos, mask)
+    font = ImageFont.truetype("fonts/NotoSans-Bold.ttf", size=36)
+
+    # --- Tactician, rank badge, name (or placement + LP) ---
+    companion_width = 220
+    companion_final_image = Image.new("RGBA", (companion_width, 150), background_color)
+    draw = ImageDraw.Draw(companion_final_image)
+    companion_path = get_companion_icon(mappings["companion_mapping"], (participant.get("companion") or {}).get("content_ID"))
+    if companion_path:
+        try:
+            companion_image = await fetch_image(LOL_CDRAGON_BASE + companion_path.lower())
+            circle_img = circular_crop(center_square_crop(companion_image))
+            circle_img.thumbnail((70, 70))
+            companion_final_image.paste(circle_img, (20, 20), circle_img)
+        except Exception as e:
+            print(f"[WARN] Tactician image failed: {e}")
+
+    if show_result:
+        placement = participant.get("placement") or 0
+        colors = ['#F0B52B', "#B8B5B5", '#A45F00', '#595988', "#748283", '#748283', '#748283', '#748283']
+        draw.text((20, 90), ordinal(placement), font=font,
+                  fill=colors[placement - 1] if 1 <= placement <= 8 else "white")
+        if lp_delta is not None:
+            lp_font = ImageFont.truetype("fonts/NotoSans-Bold.ttf", size=30)
+            lp_color = "#5485eb" if lp_delta > 0 else "#e64253" if lp_delta < 0 else "#8a8a8a"
+            x = 20 + draw.textlength(ordinal(placement), font=font) + 14
+            draw.text((x, 95), f"{lp_delta:+d} LP", font=lp_font, fill=lp_color)
+    else:
+        name = participant.get('riotIdGameName') or 'Unknown'
+        ellipsis = "…"
+        if draw.textlength(name, font=font) > 200:
+            while name and draw.textlength(name + ellipsis, font=font) > 200:
+                name = name[:-1]
+            name += ellipsis
+        draw.text((20, 90), name, font=font, fill="white")
+
+    tier, division = "UNRANKED", "I"
+    if rank:
+        tier, division = rank
+    else:
+        try:
+            rank_info = await get_rank_info(region, participant["puuid"], tft_token)
+        except Exception as err:
+            print(f"[WARN] Rank lookup failed for strip: {err}")
+            rank_info = []
+        for entry in rank_info or []:
+            if entry['queueType'] == 'RANKED_TFT':
+                tier, division = entry['tier'], entry['rank']
+    rank_str = rank_label(tier, division)
+    bbox = font.getbbox(rank_str)
+    padding_x = 12
+    x, y = 100, 25
+    draw.rounded_rectangle([x, y, x + (bbox[2] - bbox[0]) + padding_x, 80], radius=8,
+                           fill=dicts.rank_to_text_fill[tier], outline=None)
+    draw.text((x + padding_x / 2, y), rank_str, font=font, fill="#fdda82" if tier == "CHALLENGER" else "white")
+
+    # --- Units with items ---
+    units = participant.get('units', [])
+    champ_area_width = 1200 - trait_final_width - companion_width
+    champ_img_width = int(min((1180 - trait_final_width - companion_width) / len(units), 70)) if units else 70
+    champ_final_image = Image.new("RGBA", (champ_area_width, 150), background_color)
+
+    async def process_unit(unit):
+        custom_rarity = dicts.rarity_map.get(unit["rarity"], unit["rarity"])
+        rarity_url = ("https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-tft-team-planner/global/default/"
+                      f"images/cteamplanner_championbutton_tier{custom_rarity}.png")
+        icon_resized, rarity_resized = await asyncio.gather(
+            fetch_image(tft_champion_icon_url(unit["character_id"]), (64, 64)),
+            fetch_image(rarity_url, (72, 72)),
+        )
+        return {"champion_name": unit["character_id"], "icon_resized": icon_resized,
+                "rarity_resized": rarity_resized, "rarity": unit["rarity"], "tier": unit["tier"],
+                "item_names": unit.get("itemNames", [])}
+
+    # gather keeps the units' order, so units tied on rarity don't swap places between renders
+    champ_unit_data = sorted(await asyncio.gather(*[process_unit(u) for u in units]), key=lambda x: x['rarity'])
+
+    async def paste_champion(unit, i):
+        champ_image = await champion_image(unit, mappings["item_mapping"])
+        if champ_image:
+            champ_image.thumbnail((champ_img_width, 150))
+            champ_final_image.paste(champ_image, ((champ_img_width + 1) * i, 15), champ_image)
+
+    await asyncio.gather(*[paste_champion(unit, i) for i, unit in enumerate(champ_unit_data)])
+
+    # --- Combine ---
+    strip = Image.new("RGBA", (1200, 150), (0, 0, 0, 0))
+    strip.paste(trait_final_image, (companion_width, 0), trait_final_image)
+    strip.paste(champ_final_image, (companion_width + trait_final_width, 0), champ_final_image)
+    strip.paste(companion_final_image, (0, 0), companion_final_image)
+    return strip
+
+
 # Function to grab previous match data
 async def last_match(gameName, tagLine, mode, mass_region, tft_token, region, game_num):
     puuid = await get_puuid(gameName, tagLine, mass_region, tft_token)
