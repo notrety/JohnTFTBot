@@ -1662,6 +1662,19 @@ async def fetch_tft_participant(match_id, mass_region, puuid, tft_token):
     return participant
 
 
+def crop_to_shared_content(images):
+    """Trim empty (transparent) margins. Left and right edges are shared by all images, so they
+    keep one width and Discord shows them at the same scale; top and bottom are trimmed per image,
+    so a strip with little content isn't padded to the height of the tallest one."""
+    boxes = [img.getchannel("A").getbbox() for img in images]
+    found = [b for b in boxes if b]
+    if not found:
+        return images
+    left = min(b[0] for b in found)
+    right = max(b[2] for b in found)
+    return [img.crop((left, box[1], right, box[3])) if box else img for img, box in zip(images, boxes)]
+
+
 def tft_image_file(image, filename):
     """discord.File for a PIL image, rendered in memory."""
     buffer = BytesIO()
@@ -1671,13 +1684,14 @@ def tft_image_file(image, filename):
 
 
 async def render_tft_strip(participant, viewer_puuid, region, tft_token, mappings, rank=None,
-                           show_result=False, lp_delta=None):
+                           show_result=False, lp_delta=None, highlight=True):
     """One-row board strip (1200x150): tactician, rank badge and name | traits | units with items.
     Used by "All Boards" on !r and by !t. With show_result, the name is replaced by the placement
     (and LP change, if given), which is what !t wants since every strip is the same player.
     rank is an optional (tier, division) for the badge; without it the current rank is looked up.
+    highlight=False keeps the background transparent even for the viewer's own strip.
     Returns a PIL image."""
-    background_color = "#2F3136" if viewer_puuid == participant.get('puuid') else (0, 0, 0, 0)
+    background_color = "#2F3136" if highlight and viewer_puuid == participant.get('puuid') else (0, 0, 0, 0)
 
     # --- Traits (up to 5 per line, wrapped onto 3 lines) ---
     filtered_traits = [trait for trait in participant.get('traits', []) if trait['style'] >= 1]

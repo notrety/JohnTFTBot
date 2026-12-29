@@ -1526,27 +1526,33 @@ class BotCommands(commands.Cog):
                 if row['elo'] is not None:
                     tier, division, _ = helpers.lp_to_div(row['elo'], "TFT", region)
                     rank = (tier, division)
-                strip = await helpers.render_tft_strip(
+                # Transparent background (no highlight): the embed provides the backdrop
+                return await helpers.render_tft_strip(
                     participant, puuid, region, self.tft_token, mappings,
-                    rank=rank, show_result=True, lp_delta=delta)
+                    rank=rank, show_result=True, lp_delta=delta, highlight=False)
 
+        async with ctx.typing():
+            results = await asyncio.gather(*(render(r) for r in recent_rows), return_exceptions=True)
+
+        drawn = []
+        for row, res in zip(recent_rows, results):
+            if isinstance(res, Exception):
+                print(f"Board failed for {row['match_id']}: {res!r}")
+                continue
+            drawn.append((row, res))
+
+        # Trim the empty margins, cropping every strip to the same box so they show at the same scale
+        cropped = helpers.crop_to_shared_content([img for _, img in drawn])
+
+        embeds, files = [], []
+        for (row, _), strip in zip(drawn, cropped):
             filename = f"strip_{row['match_id']}.png"
             placement = row['placement']
             color = placement_colors[placement - 1] if 1 <= placement <= 8 else "#748283"
             strip_embed = discord.Embed(color=discord.Color(int(color.strip("#"), 16)))
             strip_embed.set_image(url=f"attachment://{filename}")
-            return strip_embed, helpers.tft_image_file(strip, filename)
-
-        async with ctx.typing():
-            results = await asyncio.gather(*(render(r) for r in recent_rows), return_exceptions=True)
-
-        embeds, files = [], []
-        for row, res in zip(recent_rows, results):
-            if isinstance(res, Exception):
-                print(f"Board failed for {row['match_id']}: {res!r}")
-                continue
-            embeds.append(res[0])
-            files.append(res[1])
+            embeds.append(strip_embed)
+            files.append(helpers.tft_image_file(strip, filename))
 
         if embeds:
             await ctx.send(embeds=embeds, files=files)
