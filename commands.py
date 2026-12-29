@@ -2,6 +2,7 @@ import discord
 import helpers
 import dicts
 import asyncio
+import contextlib
 import random
 import os
 import matplotlib.pyplot as plt
@@ -1552,6 +1553,206 @@ class BotCommands(commands.Cog):
         else:
             await ctx.send("Couldn't load today's boards. Try again in a moment.")
 
+    # ------------------------------------------------------------------
+    # Slash command counterparts
+    # ------------------------------------------------------------------
+    # Each slash command turns its options into the same arguments (and alias, for modes)
+    # the ! command would get, then runs that ! command's code. Both stay in step, and the
+    # logic lives in one place.
+
+    async def _run_as_slash(self, interaction: discord.Interaction, command, invoked_with, args=(), **kwargs):
+        # Defer first: many commands call Riot before their first message, and Discord
+        # requires a response within 3 seconds
+        await interaction.response.defer(thinking=True)
+        ctx = await commands.Context.from_interaction(interaction)
+        ctx.invoked_with = invoked_with  # mode aliases like "rn" / "sumw" are read from this
+        ctx.typing = lambda *a, **kw: contextlib.nullcontext()  # already deferred; typing() would defer again
+
+        sent = False
+        original_send = ctx.send
+
+        async def tracked_send(*a, **kw):
+            nonlocal sent
+            sent = True
+            return await original_send(*a, **kw)
+
+        ctx.send = tracked_send
+        try:
+            await command.callback(self, ctx, *args, **kwargs)
+        except Exception as e:
+            print(f"[SLASH] /{interaction.command.name} failed: {e!r}")
+            if not sent:
+                await interaction.followup.send("Something went wrong running that command.", ephemeral=True)
+            return
+        if not sent:
+            # Some ! command paths stop without sending anything (e.g. an unknown Riot ID)
+            await interaction.followup.send("Couldn't find anything for that. Check the player and try again.",
+                                            ephemeral=True)
+
+    @staticmethod
+    def _lookup_args(game=None, user=None, riot_id=None):
+        """Build the ! command arguments (parse_args format) from slash options.
+        Returns (args, error)."""
+        args = [str(game)] if game else []
+        if riot_id:
+            if "#" not in riot_id:
+                return None, "Riot ID should look like `Name#TAG`."
+            name, tag = riot_id.rsplit("#", 1)
+            if not name.strip() or not tag.strip():
+                return None, "Riot ID should look like `Name#TAG`."
+            args += [name.strip(), tag.strip()]
+        elif user:
+            args.append(f"<@{user.id}>")
+        return tuple(args), None
+
+    async def _lookup_slash(self, interaction, command, invoked_with, game=None, user=None, riot_id=None):
+        args, error = self._lookup_args(game, user, riot_id)
+        if error:
+            return await interaction.response.send_message(error, ephemeral=True)
+        await self._run_as_slash(interaction, command, invoked_with, args)
+
+    _WHO = {
+        "user": "A linked Discord user (leave empty for yourself)",
+        "riot_id": "A Riot ID like Name#TAG, for players who aren't linked",
+    }
+
+    @discord.app_commands.command(name="ping", description="Check the bot is online")
+    async def slash_ping(self, interaction: discord.Interaction):
+        await self._run_as_slash(interaction, self.ping, "ping")
+
+    @discord.app_commands.command(name="stats", description="TFT ranked stats")
+    @discord.app_commands.describe(**_WHO)
+    async def slash_stats(self, interaction: discord.Interaction, user: discord.User = None, riot_id: str = None):
+        await self._lookup_slash(interaction, self.stats, "stats", user=user, riot_id=riot_id)
+
+    @discord.app_commands.command(name="leaguestats", description="League ranked solo/duo stats and top champions")
+    @discord.app_commands.describe(**_WHO)
+    async def slash_leaguestats(self, interaction: discord.Interaction, user: discord.User = None, riot_id: str = None):
+        await self._lookup_slash(interaction, self.leagueStats, "ls", user=user, riot_id=riot_id)
+
+    @discord.app_commands.command(name="recent", description="TFT match details for a recent game")
+    @discord.app_commands.describe(mode="Game mode (default ranked)", game="1 = most recent game (up to 20)", **_WHO)
+    @discord.app_commands.choices(mode=[
+        discord.app_commands.Choice(name="Ranked", value="r"),
+        discord.app_commands.Choice(name="Normal", value="rn"),
+        discord.app_commands.Choice(name="Hyper Roll", value="rh"),
+        discord.app_commands.Choice(name="Double Up", value="rd"),
+        discord.app_commands.Choice(name="Game modes", value="rg"),
+    ])
+    async def slash_recent(self, interaction: discord.Interaction,
+                           mode: discord.app_commands.Choice[str] = None,
+                           game: discord.app_commands.Range[int, 1, 20] = None,
+                           user: discord.User = None, riot_id: str = None):
+        await self._lookup_slash(interaction, self.recent, mode.value if mode else "r", game, user, riot_id)
+
+    @discord.app_commands.command(name="recentleague", description="League match details for a recent game")
+    @discord.app_commands.describe(mode="Queue (default ranked solo/duo)", game="1 = most recent game", **_WHO)
+    @discord.app_commands.choices(mode=[
+        discord.app_commands.Choice(name="Ranked Solo/Duo", value="lr"),
+        discord.app_commands.Choice(name="Ranked Flex", value="lrf"),
+        discord.app_commands.Choice(name="Ranked 5s", value="lr5"),
+        discord.app_commands.Choice(name="Draft Pick", value="lrn"),
+        discord.app_commands.Choice(name="Swiftplay", value="lrq"),
+        discord.app_commands.Choice(name="ARAM", value="lra"),
+        discord.app_commands.Choice(name="Clash", value="lrc"),
+        discord.app_commands.Choice(name="ARAM Clash", value="lrac"),
+    ])
+    async def slash_recentleague(self, interaction: discord.Interaction,
+                                 mode: discord.app_commands.Choice[str] = None,
+                                 game: discord.app_commands.Range[int, 1, 100] = None,
+                                 user: discord.User = None, riot_id: str = None):
+        await self._lookup_slash(interaction, self.recent_league, mode.value if mode else "lr", game, user, riot_id)
+
+    @discord.app_commands.command(name="history", description="TFT placements from recent games")
+    @discord.app_commands.describe(mode="Game mode (default ranked)", games="How many games (default 20)", **_WHO)
+    @discord.app_commands.choices(mode=[
+        discord.app_commands.Choice(name="Ranked", value="h"),
+        discord.app_commands.Choice(name="Normal", value="hn"),
+        discord.app_commands.Choice(name="Hyper Roll", value="hh"),
+        discord.app_commands.Choice(name="Double Up", value="hd"),
+        discord.app_commands.Choice(name="Game modes", value="hg"),
+    ])
+    async def slash_history(self, interaction: discord.Interaction,
+                            mode: discord.app_commands.Choice[str] = None,
+                            games: discord.app_commands.Range[int, 1, 20] = None,
+                            user: discord.User = None, riot_id: str = None):
+        await self._lookup_slash(interaction, self.history, mode.value if mode else "h", games, user, riot_id)
+
+    @discord.app_commands.command(name="today", description="Today's TFT ranked games, LP change and boards (linked players)")
+    @discord.app_commands.describe(user=_WHO["user"])
+    async def slash_today(self, interaction: discord.Interaction, user: discord.User = None):
+        await self._lookup_slash(interaction, self.today, "t", user=user)
+
+    @discord.app_commands.command(name="todayleague", description="Today's League solo/duo games and LP change (linked players)")
+    @discord.app_commands.describe(user=_WHO["user"])
+    async def slash_todayleague(self, interaction: discord.Interaction, user: discord.User = None):
+        await self._lookup_slash(interaction, self.today_league, "lt", user=user)
+
+    _PERIOD = [
+        discord.app_commands.Choice(name="Today", value="day"),
+        discord.app_commands.Choice(name="Past week", value="week"),
+    ]
+
+    @discord.app_commands.command(name="summary", description="Server TFT summary for today or the past week")
+    @discord.app_commands.describe(period="Today (default) or the past week")
+    @discord.app_commands.choices(period=_PERIOD)
+    @discord.app_commands.guild_only()
+    async def slash_summary(self, interaction: discord.Interaction, period: discord.app_commands.Choice[str] = None):
+        weekly = period is not None and period.value == "week"
+        await self._run_as_slash(interaction, self.summary, "sumw" if weekly else "sum")
+
+    @discord.app_commands.command(name="leaguesummary", description="Server League solo/duo summary for today or the past week")
+    @discord.app_commands.describe(period="Today (default) or the past week")
+    @discord.app_commands.choices(period=_PERIOD)
+    @discord.app_commands.guild_only()
+    async def slash_leaguesummary(self, interaction: discord.Interaction, period: discord.app_commands.Choice[str] = None):
+        weekly = period is not None and period.value == "week"
+        await self._run_as_slash(interaction, self.league_summary, "lsumw" if weekly else "lsum")
+
+    _SCOPE = [
+        discord.app_commands.Choice(name="All linked players", value="all"),
+        discord.app_commands.Choice(name="This server", value="server"),
+    ]
+
+    @discord.app_commands.command(name="leaderboard", description="TFT leaderboard of linked players")
+    @discord.app_commands.describe(scope="All linked players (default) or only this server")
+    @discord.app_commands.choices(scope=_SCOPE)
+    async def slash_leaderboard(self, interaction: discord.Interaction, scope: discord.app_commands.Choice[str] = None):
+        server = scope is not None and scope.value == "server"
+        await self._run_as_slash(interaction, self.lb, "server" if server else "lb")
+
+    @discord.app_commands.command(name="leagueleaderboard", description="League leaderboard of linked players")
+    @discord.app_commands.describe(scope="All linked players (default) or only this server",
+                                   queue="Ranked queue to rank by (default solo/duo)")
+    @discord.app_commands.choices(scope=_SCOPE, queue=[
+        discord.app_commands.Choice(name="Solo/Duo", value="solo"),
+        discord.app_commands.Choice(name="Flex", value="flex"),
+        discord.app_commands.Choice(name="Ranked 5s", value="5s"),
+    ])
+    async def slash_leagueleaderboard(self, interaction: discord.Interaction,
+                                      scope: discord.app_commands.Choice[str] = None,
+                                      queue: discord.app_commands.Choice[str] = None):
+        server = scope is not None and scope.value == "server"
+        await self._run_as_slash(interaction, self.leaguelb, "lserver" if server else "llb",
+                                 queue=queue.value if queue else "solo")
+
+    @discord.app_commands.command(name="cutoff", description="Challenger and Grandmaster LP cutoffs (TFT and League)")
+    async def slash_cutoff(self, interaction: discord.Interaction):
+        await self._run_as_slash(interaction, self.cutoff, "cutoff")
+
+    @discord.app_commands.command(name="roll", description="Roll a random number")
+    @discord.app_commands.describe(max="Highest number (default 100)")
+    async def slash_roll(self, interaction: discord.Interaction, max: discord.app_commands.Range[int, 1] = None):
+        await self._run_as_slash(interaction, self.roll, "roll", (str(max),) if max else ())
+
+    @discord.app_commands.command(name="help", description="How to use the bot")
+    async def slash_help(self, interaction: discord.Interaction):
+        await self._run_as_slash(interaction, self.help, "help")
+
+    @discord.app_commands.command(name="commands", description="Full list of commands")
+    async def slash_commands(self, interaction: discord.Interaction):
+        await self._run_as_slash(interaction, self.commands, "commands")
+
     # Short how-to guide; the full command list lives in !commands
     @commands.command(name="help", aliases=["howto", "guide"])
     async def help(self, ctx):
@@ -1559,7 +1760,8 @@ class BotCommands(commands.Cog):
             title="How to use the bot",
             description=(
                 "Look up TFT and League of Legends ranks, matches and LP. "
-                "Commands start with `!`, and `!commands` lists every one."
+                "Commands start with `!`, and `!commands` lists every one. "
+                "Each also has a `/` version with menus for its options, e.g. `/recent mode:Double Up`."
             ),
             color=discord.Color.blue()
         )
